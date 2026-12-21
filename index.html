@@ -115,7 +115,7 @@ button.b.pri{background:var(--b);border-color:var(--b)}
     <button class="b" id="pause">Pause</button>
     <button class="b" id="reset">Reset stats</button>
   </div>
-  <div class="warn">Demo and Live modes place actual multiplier contracts on the account the token belongs to (Trade scope needed). Demo mode only accepts a demo token and Live mode only a real one, so a mismatch falls back to paper. Live uses real money and can lose the full stake on every trade. Start on Demo. Nothing here is a profit promise.</div>
+  <div class="warn">Live prices need no login. To trade, create a Personal Access Token (Trade scope) and an App ID at developers.deriv.com, paste both above, pick Demo or Live and click Apply. Demo mode only uses your demo account and Live only your real one. If the account can't connect, the desk keeps showing prices but places no trades. Live uses real money and can lose the full stake on every trade. Start on Demo. Nothing here is a profit promise.</div>
 </details>
 
 <script>
@@ -152,7 +152,9 @@ const AGENTS=[
 const FIELDS=[
  ['feed','Price feed','sel',[['live','Deriv live'],['sim','Simulated']]],
  ['mode','Execution','sel',[['paper','Paper (no orders)'],['demo','Deriv DEMO account'],['live','Deriv LIVE (real money)']]],
- ['appId','Deriv app_id','txt'],['token','API token (Trade scope, must match mode)','pw'],
+ ['appId','Your Deriv App ID (developers.deriv.com)','txt'],['token','Personal Access Token pat_… (Trade scope)','pw'],
+ ['acct','Account ID (optional, e.g. DOT90004580)','txt'],['multFixed','Fixed multiplier (0 = auto)','num'],
+ ['remember','Remember token on this device','chk'],
  ['start','Paper start balance $','num'],['size','Stake % of balance','num'],
  ['thr','Consensus threshold (0-1)','num'],['minAgree','Min agreeing voters (of 6)','num'],
  ['tp','Take profit % of stake','num'],['sl','Stop loss % of stake','num'],
@@ -160,15 +162,14 @@ const FIELDS=[
  ['cool','Cooldown per symbol (s)','num'],['dayLoss','Daily loss stop %','num'],
  ['lev','Multiplier scale (1 = ~14% stake per 1m sigma)','num'],['simSpeed','Sim speed (x)','num']
 ];
-const cfg={feed:'live',mode:'paper',appId:'1089',token:'',start:100,size:25,thr:0.5,minAgree:4,tp:50,sl:30,trail:20,hold:8,cool:30,dayLoss:20,lev:1,simSpeed:8};
+const cfg={feed:'live',mode:'paper',appId:'',token:'',acct:'',multFixed:0,remember:false,start:100,size:25,thr:0.5,minAgree:4,tp:50,sl:30,trail:20,hold:8,cool:30,dayLoss:20,lev:1,simSpeed:8};
 const S={running:true,bal:100,startBal:100,dayStart:100,wins:0,losses:0,trades:0,best:null,consecL:0,pauseUntil:0,
  pos:null,pending:false,verdict:{k:'SCAN',sym:null,note:'warming up'},verdictUntil:0,
  pairs:0,passed:0,blocked:0,cons:0,lastTrade:{},blockLog:{},markers:[],logs:[],pinned:null,scanIdx:0,lastBest:null};
 const D={};SYMS.forEach(s=>D[s.id]={c:[],last:null,lastT:0,res:null,off:false});
 const meta=id=>SYMS.find(s=>s.id===id);
 
-let feedKind='none',simClock=0,ws=null,reqId=1,ACC=null,pingT=null,simT=null,retry=0;
-const pend=new Map();
+let feedKind='none',simClock=0,ACC=null,pingT=null,simT=null,gen=0,pubRetry=0,tradeRetry=0;
 const NOW=()=>feedKind==='sim'?simClock:Date.now()/1000;
 const equity=()=>cfg.mode!=='paper'&&ACC?S.bal+(S.pos?S.pos.stake+S.pos.pnl:0):S.bal+(S.pos?S.pos.pnl:0);
 
@@ -184,78 +185,170 @@ function renderLog(){
 function banner(msg){const b=$('banner');b.style.display=msg?'block':'none';b.textContent=msg||''}
 
 /* ───────── market data ───────── */
-function onTick(id,epoch,q){
-  const d=D[id];d.last=q;d.lastT=epoch;
+function pushTick(d,epoch,q){
   const b=Math.floor(epoch/60)*60,c=d.c,l=c[c.length-1];
   if(!l||b>l.t){c.push({t:b,o:q,h:q,l:q,c:q});if(c.length>240)c.shift()}
-  else{l.h=Math.max(l.h,q);l.l=Math.min(l.l,q);l.c=q}
+  else if(b===l.t){l.h=Math.max(l.h,q);l.l=Math.min(l.l,q);l.c=q}
+}
+function onTick(id,epoch,q){
+  const d=D[id];if(!d)return;
+  d.last=q;d.lastT=feedKind==='sim'?epoch:Date.now()/1000;
+  pushTick(d,epoch,q);
 }
 
-/* Deriv WebSocket */
-function api(req){
-  return new Promise((res,rej)=>{
-    if(!ws||ws.readyState!==1)return rej(new Error('socket not open'));
-    const id=reqId++;req.req_id=id;pend.set(id,{res,rej});ws.send(JSON.stringify(req));
-    setTimeout(()=>{if(pend.has(id)){pend.delete(id);rej(new Error('timeout: '+Object.keys(req)[0]))}},15000);
-  });
+/* ───── Deriv connections (new API) ─────
+   public : wss://api.derivws.com/trading/v1/options/ws/public   (no auth)
+   trading: REST list accounts -> POST OTP -> wss://.../ws/demo|real?otp=...  (PAT + Deriv-App-ID) */
+const API_REST='https://api.derivws.com';
+const PUBLIC_URLS=()=>[
+  'wss://api.derivws.com/trading/v1/options/ws/public',
+  'wss://api-core.deriv.com/options/v1/ws/public',
+  'wss://ws.derivws.com/websockets/v3?app_id='+encodeURIComponent(cfg.appId||'1089')
+];
+class Conn{
+  constructor(){this.ws=null;this.pend=new Map();this.n=1;this.onmsg=()=>{};this.onclose=()=>{};this.url=''}
+  get ok(){return !!this.ws&&this.ws.readyState===1}
+  open(url,ms){
+    return new Promise((res,rej)=>{
+      let done=false,ws;
+      try{ws=new WebSocket(url)}catch(e){return rej(e)}
+      const t=setTimeout(()=>{if(!done){done=true;try{ws.close()}catch{}rej(new Error('timeout'))}},ms||7000);
+      ws.onopen=()=>{if(done)return;done=true;clearTimeout(t);this.ws=ws;this.url=url;res()};
+      ws.onerror=()=>{};
+      ws.onclose=()=>{
+        clearTimeout(t);
+        if(!done){done=true;return rej(new Error('closed'))}
+        if(this.ws===ws){this.ws=null;this.drop('socket closed');this.onclose()}
+      };
+      ws.onmessage=e=>{
+        let m;try{m=JSON.parse(e.data)}catch{return}
+        const id=m.req_id,p=id&&this.pend.get(id);
+        if(p){this.pend.delete(id);m.error?p.rej(new Error(m.error.message||m.error.code||'error')):p.res(m)}
+        else if(m.error)log('ERR','',m.error.message||m.error.code||'socket error');
+        if(!m.error)this.onmsg(m);
+      };
+    });
+  }
+  req(obj,ms){
+    return new Promise((res,rej)=>{
+      if(!this.ok)return rej(new Error('socket not open'));
+      const id=this.n++;this.pend.set(id,{res,rej});
+      try{this.ws.send(JSON.stringify({...obj,req_id:id}))}catch(e){this.pend.delete(id);return rej(e)}
+      setTimeout(()=>{if(this.pend.has(id)){this.pend.delete(id);rej(new Error('timeout: '+Object.keys(obj)[0]))}},ms||15000);
+    });
+  }
+  send(o){if(this.ok)this.ws.send(JSON.stringify(o))}
+  drop(why){this.pend.forEach(p=>p.rej(new Error(why)));this.pend.clear()}
+  close(){const w=this.ws;this.ws=null;this.drop('closed');if(w){try{w.close()}catch{}}}
 }
+const pub=new Conn(),trade=new Conn();
+const tradeReady=()=>cfg.mode==='paper'||(!!ACC&&!ACC.down&&trade.ok);
+const errMsg=j=>j&&j.errors&&j.errors[0]?(j.errors[0].message||j.errors[0].code):'';
+
 function route(m){
-  if(m.msg_type==='tick'&&m.tick)onTick(m.tick.symbol,m.tick.epoch,+m.tick.quote);
+  if(m.msg_type==='tick'&&m.tick)onTick(m.tick.symbol||m.tick.underlying_symbol,m.tick.epoch,+m.tick.quote);
   else if(m.msg_type==='balance'&&m.balance&&ACC){S.bal=+m.balance.balance}
   else if(m.msg_type==='proposal_open_contract'&&m.proposal_open_contract)onContract(m.proposal_open_contract);
 }
-function connectLive(){
-  feedKind='live';setStatus();
-  let opened=false;
-  try{ws=new WebSocket(`wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(cfg.appId)}`)}catch(e){return fallback('cannot open socket')}
-  const sock=ws;
-  const to=setTimeout(()=>{if(!opened){sock.close();fallback('connect timeout')}},7000);
-  sock.onopen=()=>{opened=true;clearTimeout(to);retry=0;initLive().catch(e=>log('ERR','',e.message))};
-  sock.onmessage=e=>{
-    let m;try{m=JSON.parse(e.data)}catch{return}
-    if(m.req_id&&pend.has(m.req_id)){const p=pend.get(m.req_id);pend.delete(m.req_id);m.error?p.rej(new Error(m.error.message)):p.res(m)}
-    else if(m.error&&!m.req_id)log('ERR','',m.error.message);
-    if(!m.error)route(m);
-  };
-  sock.onerror=()=>{};
-  sock.onclose=()=>{
-    clearTimeout(to);clearInterval(pingT);
-    if(sock!==ws||feedKind!=='live')return;
-    if(!opened)return fallback('connection failed');
-    if(++retry>5)return fallback('lost connection');
-    setStatus('reconnecting…');setTimeout(()=>{if(feedKind==='live')connectLive()},2000*retry);
-  };
-}
-async function initLive(){
-  pingT=setInterval(()=>{if(ws&&ws.readyState===1)ws.send('{"ping":1}')},30000);
-  for(const s of SYMS){
-    try{
-      const h=await api({ticks_history:s.id,adjust_start_time:1,count:150,end:'latest',style:'candles',granularity:60});
-      const d=D[s.id];d.c=h.candles.map(x=>({t:x.epoch,o:+x.open,h:+x.high,l:+x.low,c:+x.close}));
-      const lc=d.c[d.c.length-1];d.last=lc.c;d.lastT=Date.now()/1000;d.off=false;
-      await api({ticks:s.id,subscribe:1});
-    }catch(e){D[s.id].off=true;log('ERR',s.id,'feed unavailable: '+e.message)}
+pub.onmsg=route;trade.onmsg=route;
+
+async function connectPublic(g){
+  feedKind='live';setStatus('connecting…');
+  let ok=false;
+  for(const u of PUBLIC_URLS()){
+    try{await pub.open(u,6000);ok=true;break}catch(e){}
+    if(g!==gen)return;
   }
-  setStatus();
-  if(cfg.mode!=='paper')await authorize();
+  if(g!==gen){pub.close();return}
+  if(!ok)return fallback('could not reach any Deriv public socket');
+  pub.onclose=()=>{
+    if(g!==gen||feedKind!=='live')return;
+    if(++pubRetry>6)return fallback('lost connection to Deriv');
+    setStatus('reconnecting…');setTimeout(()=>{if(g===gen)connectPublic(g).catch(()=>{})},1500*pubRetry);
+  };
+  pubRetry=0;
+  await initFeed(g);
 }
-async function authorize(){
-  if(!cfg.token){log('ERR','','no token set, staying in paper mode');cfg.mode='paper';return}
+async function loadHistory(id){
+  const d=D[id];
   try{
-    const a=(await api({authorize:cfg.token})).authorize;
-    const wantReal=cfg.mode==='live',isReal=!a.is_virtual;
-    if(wantReal!==isReal){cfg.mode='paper';ACC=null;const m=`Token is for a ${isReal?'REAL':'DEMO'} account but mode was ${wantReal?'Live':'Demo'}. Switched to paper.`;log('BLOCK','',m);banner(m);return}
-    if(wantReal&&!confirm(`LIVE MODE\n\nThis will place REAL-MONEY leveraged contracts on ${a.loginid} (${a.currency} ${a.balance}).\n\nStake ${cfg.size}% of balance per trade.\n\nContinue?`)){cfg.mode='paper';ACC=null;log('INFO','','live mode cancelled, paper mode');return}
-    ACC={id:a.loginid,cur:a.currency,virt:!!a.is_virtual,mults:{}};
-    S.bal=+a.balance;S.startBal=S.dayStart=S.bal;
-    await api({balance:1,subscribe:1});
-    log('INFO','',`authorized ${a.loginid} (${a.is_virtual?'demo':'REAL'}) ${a.currency}`);
-    setStatus();
-  }catch(e){cfg.mode='paper';ACC=null;log('ERR','','authorize failed: '+e.message+' → paper mode')}
+    const h=await pub.req({ticks_history:id,adjust_start_time:1,count:150,end:'latest',style:'candles',granularity:60});
+    if(h.candles&&h.candles.length){d.c=h.candles.map(x=>({t:+x.epoch,o:+x.open,h:+x.high,l:+x.low,c:+x.close}));return}
+  }catch(e){if(/closed/.test(e.message))throw e}
+  const h=await pub.req({ticks_history:id,count:5000,end:'latest',style:'ticks'});
+  const t=h.history&&h.history.times,pr=h.history&&h.history.prices;
+  if(!t||!t.length)throw new Error('no history');
+  d.c=[];for(let i=0;i<t.length;i++)pushTick(d,+t[i],+pr[i]);
+}
+async function initFeed(g){
+  clearInterval(pingT);
+  pingT=setInterval(()=>{pub.send({ping:1});trade.send({ping:1})},30000);
+  let okCount=0;
+  for(const s of SYMS){
+    if(g!==gen)return;
+    try{
+      await loadHistory(s.id);
+      const d=D[s.id],lc=d.c[d.c.length-1];d.last=lc.c;d.lastT=Date.now()/1000;d.off=false;
+      await pub.req({ticks:s.id,subscribe:1});okCount++;
+    }catch(e){if(g!==gen)return;D[s.id].off=true;log('ERR',s.id,'feed unavailable: '+e.message)}
+  }
+  if(g!==gen)return;
+  if(!okCount)return fallback('no symbols could be loaded');
+  setStatus();
+}
+
+/* trading socket: accounts -> OTP -> authenticated ws */
+async function connectTrade(g,reconnect){
+  const want=cfg.mode==='live'?'real':'demo';
+  if(!cfg.token)throw new Error('no Personal Access Token set');
+  if(!cfg.appId)throw new Error('no App ID set. Register an app at developers.deriv.com and paste its App ID');
+  const hdr={Authorization:'Bearer '+cfg.token,'Deriv-App-ID':cfg.appId};
+  let acc;
+  try{
+    const r=await fetch(API_REST+'/trading/v1/options/accounts',{headers:hdr});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(errMsg(j)||('accounts HTTP '+r.status));
+    const list=Array.isArray(j.data)?j.data:(j.data?[j.data]:[]);
+    let pool=list.filter(a=>a.account_type===want&&(!a.status||a.status==='active'));
+    if(cfg.acct)pool=pool.filter(a=>a.account_id===cfg.acct.trim());
+    acc=pool[0];
+    if(!acc)throw new Error(`no active ${want} account${cfg.acct?' with id '+cfg.acct:''} on this token (found: ${list.map(a=>a.account_id+'/'+a.account_type).join(', ')||'none'})`);
+    if(g!==gen)return;
+    if(want==='real'&&!reconnect&&!confirm(`LIVE MODE\n\nThis will place REAL-MONEY leveraged multiplier contracts on ${acc.account_id} (${acc.currency} ${acc.balance}).\n\nStake ${cfg.size}% of balance per trade.\n\nContinue?`))throw new Error('live mode cancelled');
+    const o=await fetch(`${API_REST}/trading/v1/options/accounts/${encodeURIComponent(acc.account_id)}/otp`,{method:'POST',headers:hdr});
+    const oj=await o.json().catch(()=>({}));
+    const url=oj.data&&oj.data.url;
+    if(!o.ok||!url)throw new Error(errMsg(oj)||('otp HTTP '+o.status));
+    if(!url.includes('/ws/'+want))throw new Error('safety stop: OTP url is not a '+want+' socket');
+    if(g!==gen)return;
+    trade.onclose=()=>{
+      if(g!==gen)return;
+      if(ACC)ACC.down=true;log('ERR','','trading socket closed, reconnecting');setStatus();
+      if(++tradeRetry>5){banner('Trading connection lost. Not trading. Click Apply & reconnect.');return}
+      setTimeout(()=>{if(g===gen)connectTrade(g,true).catch(e=>tradeFail(e.message))},3000*tradeRetry);
+    };
+    await trade.open(url,8000);
+  }catch(e){
+    if(e instanceof TypeError)throw new Error('browser could not reach api.derivws.com (network or CORS block): '+e.message);
+    throw e;
+  }
+  const prev=ACC;
+  ACC={id:acc.account_id,cur:acc.currency||'USD',virt:want==='demo',mults:(prev&&prev.mults)||{},symKey:(prev&&prev.symKey)||'underlying_symbol',down:false};
+  tradeRetry=0;
+  if(!reconnect)S.bal=+acc.balance||S.bal;
+  await trade.req({balance:1,subscribe:1});
+  if(!reconnect)S.startBal=S.dayStart=S.bal;
+  if(S.pos&&S.pos.live)trade.req({proposal_open_contract:1,contract_id:S.pos.cid,subscribe:1}).catch(()=>{});
+  banner('');log('INFO','',`${want==='real'?'LIVE':'demo'} account ${acc.account_id} connected · ${acc.currency} ${S.bal}`);
+  setStatus();
+}
+function tradeFail(msg){
+  ACC=null;log('ERR','','account: '+msg);
+  banner('Not trading: '+msg+'. Prices keep streaming. Fix it and click Apply & reconnect.');setStatus();
 }
 function fallback(why){
   if(feedKind==='sim')return;
-  banner(`Deriv feed unavailable (${why}). Running on the simulated feed. Change "Price feed" in settings to retry live.`);
+  banner(`Deriv feed unavailable (${why}). Running on the simulated feed. Click Apply & reconnect to retry live.`);
   startSim();
 }
 
@@ -281,12 +374,15 @@ function startSim(){
 }
 function stopFeed(){
   clearInterval(simT);clearInterval(pingT);
-  const w=ws;ws=null;feedKind='none';if(w){try{w.close()}catch{}}
-  pend.forEach(p=>p.rej(new Error('closed')));pend.clear();ACC=null;
+  pub.close();trade.close();feedKind='none';ACC=null;
 }
 function setStatus(txt){
   const live=feedKind==='live',el=$('sub');
-  const mode=cfg.mode!=='paper'&&ACC?(ACC.virt?`Deriv DEMO ${ACC.id}`:`<b style="color:#fb6e7b">Deriv LIVE ${ACC.id}</b>`):'paper';
+  let mode='paper';
+  if(cfg.mode!=='paper'){
+    if(ACC&&!ACC.down)mode=ACC.virt?`Deriv DEMO ${ACC.id}`:`<b style="color:#fb6e7b">Deriv LIVE ${ACC.id}</b>`;
+    else mode=`<span class="r">${cfg.mode} account not connected</span>`;
+  }
   el.innerHTML=`<span class="dot ${live?'':feedKind==='sim'?'sim':'off'}"></span>${txt||(live?'live Deriv ticks':feedKind==='sim'?'SIMULATED feed':'offline')} · ${mode} · synthetic indices · multipliers`;
 }
 
@@ -341,7 +437,7 @@ function step(){
   for(const s of SYMS){const r=evaluate(s.id);D[s.id].res=r;if(!r)continue;S.pairs++;if(r.qual)cands.push(r);if(!best||r.cons>best.cons)best=r}
   S.lastBest=best?best.id:null;S.cons=best?best.cons:0;
   if(S.pos){managePosition();return}
-  if(S.pending)return;
+  if(S.pending||!tradeReady())return;
   const ok=cands.filter(r=>!r.blocker).sort((a,b)=>b.cons-a.cons);
   if(ok.length){S.passed++;openPosition(ok[0]);return}
   if(cands.length){
@@ -367,22 +463,31 @@ function managePosition(){
   else if(r&&Math.sign(r.sum)===-p.dir&&r.cons>=cfg.thr)why='consensus flipped';
   if(why)closePosition(why,k);
 }
+async function symReq(conn,base,id){
+  const keys=[ACC.symKey,ACC.symKey==='symbol'?'underlying_symbol':'symbol'];let err;
+  for(const k of keys){
+    try{const r=await conn.req({...base,[k]:id});ACC.symKey=k;return r}
+    catch(e){err=e;if(!/symbol|unrecogni|unknown|additional|invalid|required|schema/i.test(e.message))break}
+  }
+  throw err;
+}
 async function openPosition(r){
   const id=r.id,dir=r.dir,sm=meta(id),eq=S.bal;
   const stake=r2(Math.max(1,eq*cfg.size/100));
   if(stake>eq){log('BLOCK',id,'stake exceeds balance','skip');return}
   const mult0=Math.max(1,Math.round(10000/sm.vol*cfg.lev));
   const note=r.reason;
-  if(cfg.mode!=='paper'&&ACC&&feedKind==='live'){
+  if(cfg.mode!=='paper'){
+    if(!tradeReady())return;
     S.pending=true;
     try{
-      const mult=await pickMult(id,dir,mult0);
-      const ct=dir>0?'MULTUP':'MULTDOWN';
-      const pr=await api({proposal:1,amount:stake,basis:'stake',contract_type:ct,currency:ACC.cur,symbol:id,multiplier:mult,
-        limit_order:{take_profit:r2(stake*cfg.tp/100),stop_loss:r2(stake*cfg.sl/100)}});
-      const b=await api({buy:pr.proposal.id,price:pr.proposal.ask_price});
-      S.pos={sym:id,dir,entry:D[id].last,stake:r2(b.buy.buy_price),mult,t0:NOW(),pnl:0,peak:0,live:true,cid:b.buy.contract_id};
-      api({proposal_open_contract:1,contract_id:b.buy.contract_id,subscribe:1}).catch(()=>{});
+      const mult=cfg.multFixed>0?Math.round(cfg.multFixed):await pickMult(id,dir,mult0);
+      const base={proposal:1,amount:stake,basis:'stake',contract_type:dir>0?'MULTUP':'MULTDOWN',currency:ACC.cur,multiplier:mult,
+        limit_order:{take_profit:r2(stake*cfg.tp/100),stop_loss:r2(stake*cfg.sl/100)}};
+      const pr=await symReq(trade,base,id);
+      const b=await trade.req({buy:pr.proposal.id,price:pr.proposal.ask_price});
+      S.pos={sym:id,dir,entry:D[id].last,stake:r2(+b.buy.buy_price||stake),mult,t0:NOW(),pnl:0,peak:0,live:true,cid:b.buy.contract_id};
+      trade.req({proposal_open_contract:1,contract_id:b.buy.contract_id,subscribe:1}).catch(e=>log('ERR',id,'contract stream: '+e.message));
       afterOpen(r,note,mult);
     }catch(e){log('ERR',id,'order failed: '+e.message);S.lastTrade[id]=NOW()}
     finally{S.pending=false}
@@ -401,7 +506,7 @@ function closePosition(why,k){
   const p=S.pos;if(!p||p.closing)return;
   if(p.live){
     p.closing={why,k};
-    api({sell:p.cid,price:0}).catch(e=>{log('ERR',p.sym,'sell failed: '+e.message);p.closing=null});
+    trade.req({sell:p.cid,price:0}).catch(e=>{log('ERR',p.sym,'sell failed: '+e.message);p.closing=null});
   }else finalize(p.pnl,why,k);
 }
 function onContract(c){
@@ -430,11 +535,17 @@ function finalize(pnl,why,k){
 async function pickMult(id,dir,target){
   const ct=dir>0?'MULTUP':'MULTDOWN';
   if(!ACC.mults[id]){
-    const cf=await api({contracts_for:id,currency:ACC.cur,product_type:'basic'});
-    const c=(cf.contracts_for.available||[]).find(x=>x.contract_type===ct&&x.multiplier_range);
-    ACC.mults[id]=c?c.multiplier_range.map(Number):[];
+    let rng=[];
+    try{
+      const cf=await trade.req({contracts_for:id,currency:ACC.cur,product_type:'basic'});
+      const av=(cf.contracts_for&&cf.contracts_for.available)||[];
+      const c=av.find(x=>x.contract_type===ct&&(x.multiplier_range||x.multipliers));
+      rng=((c&&(c.multiplier_range||c.multipliers))||[]).map(Number).filter(Boolean);
+    }catch(e){}
+    ACC.mults[id]=rng;
   }
-  const rng=ACC.mults[id];if(!rng.length)throw new Error('no multiplier range for '+id);
+  const rng=ACC.mults[id];
+  if(!rng.length)return target;
   return rng.reduce((a,b)=>Math.abs(b-target)<Math.abs(a-target)?b:a);
 }
 
@@ -588,23 +699,37 @@ function buildForm(){
 function readForm(){
   document.querySelectorAll('[data-k]').forEach(i=>{const k=i.dataset.k;cfg[k]=i.type==='checkbox'?i.checked:(typeof cfg[k]==='number'?(+i.value||0):i.value.trim())});
 }
+function saveCfg(){
+  try{const c={...cfg};if(!c.remember)c.token='';localStorage.setItem('astra.cfg',JSON.stringify(c))}catch{}
+}
+function loadCfg(){
+  try{
+    const c=JSON.parse(localStorage.getItem('astra.cfg')||'null');if(!c)return;
+    for(const k in cfg)if(k in c&&typeof c[k]===typeof cfg[k])cfg[k]=c[k];
+    if(cfg.mode==='live')cfg.mode='paper';
+  }catch{}
+}
 function resetStats(){
   Object.assign(S,{wins:0,losses:0,trades:0,best:null,consecL:0,pauseUntil:0,pos:null,pending:false,pairs:0,passed:0,blocked:0,lastTrade:{},blockLog:{},markers:[],logs:[]});
   S.verdict={k:'SCAN',sym:null,note:'warming up'};
   if(!(cfg.mode!=='paper'&&ACC))S.bal=cfg.start;
   S.startBal=S.dayStart=S.bal;
 }
-function start(){
-  stopFeed();banner('');resetStats();
-  if(cfg.feed==='sim')startSim();else connectLive();
-  setStatus();updateUI();
+async function start(){
+  const g=++gen;
+  stopFeed();banner('');resetStats();setStatus();updateUI();
+  if(cfg.feed==='sim'){startSim();return}
+  try{await connectPublic(g)}catch(e){if(g===gen)fallback(e.message);return}
+  if(g!==gen||feedKind!=='live'||cfg.mode==='paper')return;
+  setStatus();
+  try{await connectTrade(g,false)}catch(e){if(g===gen)tradeFail(e.message)}
 }
-$('apply').onclick=()=>{readForm();start()};
+$('apply').onclick=()=>{readForm();saveCfg();start()};
 $('pause').onclick=function(){S.running=!S.running;this.textContent=S.running?'Pause':'Resume'};
 $('reset').onclick=()=>{readForm();resetStats();updateUI()};
 
 /* ───────── boot ───────── */
-buildForm();buildWheel();
+loadCfg();buildForm();buildWheel();
 S.bal=S.startBal=S.dayStart=cfg.start;
 log('INFO','','desk booted · '+(cfg.feed==='live'?'connecting to Deriv':'sim'));
 start();
